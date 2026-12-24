@@ -70,3 +70,17 @@ describe('a timetable that failed to load', () => {
     }
   })
 })
+
+describe('after the last departure around a clock change', () => {
+  it.each([
+    // 23:30 in Zurich before the clocks go forward: 24 h later is already the 29th.
+    ['2027-03-27T22:30:00Z', '2027-03-27', '2027-03-28', '+0100'],
+    // 00:30 in Zurich on the day they go back: 24 h later is still the 31st.
+    ['2027-10-30T22:30:00Z', '2027-10-31', '2027-11-01', '+0200'],
+  ])('takes the next calendar day’s departures at %s', async (now, today, tomorrow, offset) => {
+    boards.byDate[today] = new Map([['s', [journey(`${today}T00:05:00${offset}`, `${today}T00:15:00${offset}`)]]])
+    boards.calls = []
+    await getLakePositions('zurichsee', new Date(now))
+    expect([...new Set(boards.calls.map((c) => c.date))]).toEqual([today, tomorrow])
+  })
+})

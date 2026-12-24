@@ -3,8 +3,8 @@
 
 import { loadServerLakeData } from './geojson-routes.server'
 import { LAKES, type Station } from './lakes-config'
-import { type ApiPassing, computePassings } from './passings'
-import { zurichDate } from './positions'
+import { type ApiPassing, computePassings, hasUsableRoute } from './passings'
+import { dayAfter, zurichDate } from './positions'
 import { forgetPast, getLakeSchedule } from './positions.server'
 
 /** A point further from every station belongs to no lake. */
@@ -49,15 +49,10 @@ async function scheduleOf(lakeId: string, date: string): Promise<Schedule> {
   if (!logged.has(schedule)) {
     logged.add(schedule)
     const precise = schedule.segments.filter((s) => s.segment.routeMatch === 'precise').length
-    console.log(`passings: ${lakeId} ${precise}/${schedule.segments.length} legs with a precise route`)
+    const used = schedule.segments.filter((s) => hasUsableRoute(s.segment)).length
+    console.log(`passings: ${lakeId} ${precise}/${schedule.segments.length} legs with a precise route, ${used} usable`)
   }
   return schedule
-}
-
-/** The calendar day after «YYYY-MM-DD» (adding 24 h to the time is off around a clock change). */
-function dayAfter(date: string): string {
-  const [year, month, day] = date.split('-').map(Number)
-  return new Date(Date.UTC(year!, month! - 1, day! + 1)).toISOString().slice(0, 10)
 }
 
 /**
@@ -71,15 +66,20 @@ export async function getPassings(lat: number, lon: number, now = new Date()): P
   const today = zurichDate(now)
   forgetPast(lakeId, today)
   const point = { lat, lon }
-  const passingsOn = async (date: string) => computePassings((await scheduleOf(lakeId, date)).segments, point, now)
+  // Both days load at once: falling back to tomorrow never waits for a second cold load (~17 s each).
+  const todaysSchedule = scheduleOf(lakeId, today)
+  const tomorrowsSchedule = scheduleOf(lakeId, dayAfter(today))
+  // Not awaited if today has pass-bys: its failure is then of no interest.
+  tomorrowsSchedule.catch(() => {})
+  const passingsOf = async (schedule: Promise<Schedule>) => computePassings((await schedule).segments, point, now)
   // A day without boats fails to load like an outage does: tomorrow decides.
-  const todays = await passingsOn(today).then(
+  const todays = await passingsOf(todaysSchedule).then(
     (found) => ({ found, error: null }),
     (error: unknown) => ({ found: [] as ApiPassing[], error }),
   )
   let passings = todays.found
   if (passings.length === 0) {
-    passings = await passingsOn(dayAfter(today)).catch(() => {
+    passings = await passingsOf(tomorrowsSchedule).catch(() => {
       if (todays.error) throw todays.error
       return []
     })

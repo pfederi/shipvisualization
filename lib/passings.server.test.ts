@@ -9,7 +9,7 @@ const stations = vi.hoisted(() => ({
     bielersee: [{ name: 'Biel/Bienne (Schiff)', latitude: 47.1327, longitude: 7.2405 }],
   } as Record<string, { name: string; latitude: number; longitude: number }[]>,
 }))
-const schedule = vi.hoisted(() => ({ calls: [] as [string, string][], byDate: {} as Record<string, unknown[]>, failing: new Set<string>(), loaded: new Map<unknown, { segments: unknown[] }>() }))
+const schedule = vi.hoisted(() => ({ calls: [] as [string, string][], byDate: {} as Record<string, unknown[]>, failing: new Set<string>(), held: new Map<string, Promise<void>>(), loaded: new Map<unknown, { segments: unknown[] }>() }))
 
 vi.mock('./geojson-routes.server', () => ({
   loadServerLakeData: async (lakeId: string) => ({ stations: stations.byLake[lakeId] ?? [], mapping: {} }),
@@ -18,9 +18,10 @@ vi.mock('./positions.server', () => ({
   forgetPast: () => {},
   getLakeSchedule: async (lakeId: string, date: string) => {
     schedule.calls.push([lakeId, date])
+    await schedule.held.get(date)
     if (schedule.failing.has(date)) throw new Error('stationboards down')
     // Like the real cache: the same object for as long as a day's legs stay loaded.
-    const segments = schedule.byDate[date] ?? []
+    const segments = (schedule.byDate[date] ??= [])
     if (!schedule.loaded.has(segments)) schedule.loaded.set(segments, { segments })
     return schedule.loaded.get(segments)
   },
@@ -58,6 +59,7 @@ beforeEach(() => {
   schedule.calls = []
   schedule.byDate = {}
   schedule.failing.clear()
+  schedule.held.clear()
 })
 
 describe('findLakeForPoint', () => {
@@ -76,7 +78,22 @@ describe('getPassings', () => {
     const now = new Date('2026-12-24T09:00:00Z')
     const result = await getPassings(THALWIL.lat, THALWIL.lon, now)
     expect(result).toMatchObject({ lake: 'Zürichsee', updatedAt: now.toISOString(), passings: [{ ship: 'Panta Rhei', course: '7' }] })
-    expect(schedule.calls).toEqual([['zurichsee', '2026-12-24']])
+    expect(schedule.calls).toEqual([['zurichsee', '2026-12-24'], ['zurichsee', '2026-12-25']])
+  })
+
+  it('loads tomorrow alongside today, not after it', async () => {
+    let release = () => {}
+    schedule.held.set('2026-12-24', new Promise<void>((resolve) => (release = resolve)))
+    const result = getPassings(THALWIL.lat, THALWIL.lon, new Date('2026-12-24T22:30:00Z'))
+    await vi.waitFor(() => expect(schedule.calls).toEqual([['zurichsee', '2026-12-24'], ['zurichsee', '2026-12-25']]))
+    release()
+    await result
+  })
+
+  it('doesn’t wait for tomorrow while today has pass-bys', async () => {
+    schedule.byDate['2026-12-24'] = [leg('2026-12-24T10:00:00Z')]
+    schedule.held.set('2026-12-25', new Promise<void>(() => {}))
+    expect((await getPassings(THALWIL.lat, THALWIL.lon, new Date('2026-12-24T09:00:00Z')))?.passings).toHaveLength(1)
   })
 
   it('answers null away from any lake, without loading a timetable', async () => {
@@ -125,14 +142,18 @@ describe('getPassings', () => {
     expect(schedule.calls).toEqual([['zurichsee', today], ['zurichsee', tomorrow]])
   })
 
-  it('logs once per loaded schedule how many legs have a precise route', async () => {
+  it('logs once per loaded schedule how many legs have a precise and a usable route', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const legs = [leg('2026-12-24T10:00:00Z'), leg('2026-12-24T11:00:00Z', 'fallback')]
     schedule.byDate['2026-12-24'] = legs
     const now = new Date('2026-12-24T09:00:00Z')
     await getPassings(THALWIL.lat, THALWIL.lon, now)
     await getPassings(THALWIL.lat, THALWIL.lon, now)
-    expect(log.mock.calls.filter((c) => String(c[0]).startsWith('passings:'))).toEqual([['passings: zurichsee 1/2 legs with a precise route']])
+    expect(log.mock.calls.filter((c) => String(c[0]).startsWith('passings:'))).toEqual([
+      ['passings: zurichsee 1/2 legs with a precise route, 1 usable'],
+      // Tomorrow has no legs here: loaded with today, logged once too.
+      ['passings: zurichsee 0/0 legs with a precise route, 0 usable'],
+    ])
     log.mockRestore()
   })
 })

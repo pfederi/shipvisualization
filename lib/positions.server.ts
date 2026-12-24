@@ -1,6 +1,6 @@
 import { loadRoutesFromFile, loadServerLakeData } from './geojson-routes.server'
 import { getConnectedLakes, getStationCoordinates, LAKES } from './lakes-config'
-import { buildDailySegments, computePositions, nameLookupDay, type ScheduleSegment, shortCourse, zurichDate } from './positions'
+import { buildDailySegments, computePositions, dayAfter, nameLookupDay, type ScheduleSegment, shortCourse, zurichDate } from './positions'
 import { getShipNameByCourseNumber } from './ship-names-api'
 import type { ShipPosition } from './ship-position'
 import { getAllStationsStationboard } from './transport-api'
@@ -125,8 +125,7 @@ export function getLakeSchedule(lakeId: string, date: string): Promise<Schedule>
 async function departuresFrom(lakeId: string, segments: { segment: ScheduleSegment }[], now: Date): Promise<Departure[]> {
   const today = upcomingDepartures(segments, now)
   if (today.length > 0) return today
-  const tomorrow = zurichDate(new Date(now.getTime() + 24 * 60 * 60_000))
-  return getLakeSchedule(lakeId, tomorrow).then(({ segments: next }) => upcomingDepartures(next, now), () => [])
+  return getLakeSchedule(lakeId, dayAfter(zurichDate(now))).then(({ segments: next }) => upcomingDepartures(next, now), () => [])
 }
 
 /** Ships sailing or waiting at a station now on a lake, cached 30 s; the day's timetable is built once per 6 h. */
