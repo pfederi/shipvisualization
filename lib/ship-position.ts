@@ -39,6 +39,7 @@ export interface RouteSegment {
   routeCoordinates?: RouteCoordinate[] // Koordinaten entlang der Route
   resolvedShipName?: string // Bereits aufgelöster Schiffsname
   lakeId?: string // See-ID für seespezifische Route-Findung
+  routeMatch?: 'precise' | 'fallback' // Wie genau die Route passt; undefined ohne Route
 }
 
 // Geschwindigkeiten in Knoten (ca.)
@@ -68,6 +69,17 @@ function findRouteBetweenStations(
   courseNumber?: string,
   lakeId?: string
 ): RouteCoordinate[] | null {
+  return findRouteBetweenStationsWithMatch(routes, from, to, courseNumber, lakeId)?.coordinates ?? null
+}
+
+/** Like findRouteBetweenStations, but also reports how close the matched route is to the stations. */
+export function findRouteBetweenStationsWithMatch(
+  routes: ShipRouteData[],
+  from: { lat: number; lon: number; name: string },
+  to: { lat: number; lon: number; name: string },
+  courseNumber?: string,
+  lakeId?: string
+): { coordinates: RouteCoordinate[]; match: 'ideal' | 'good' | 'fallback' } | null {
   const IDEAL_DISTANCE = 0.8 // Erhöht auf 800m für bessere Treffer in großen Häfen
   const MAX_DISTANCE = 1.5 // Erhöht auf 1.5km
   const FALLBACK_DISTANCE = 5.0 // ~5km
@@ -215,7 +227,7 @@ function findRouteBetweenStations(
     console.warn(`❌ Absolut keine Route gefunden für ${from.name} -> ${to.name}. Nächste Punkte waren ${absoluteMinDist.toFixed(3)} km entfernt.`)
   }
   
-  return bestMatch
+  return bestMatch && bestMatchType ? { coordinates: bestMatch, match: bestMatchType } : null
 }
 
 // Berechnet die Position entlang einer Route basierend auf Fortschritt
@@ -647,14 +659,21 @@ export function createRouteSegmentFromStationboard(
     )
   }
   
+  // Seespezifische Treffer gelten als genau
+  let routeMatch: RouteSegment['routeMatch'] = routeCoordinates ? 'precise' : undefined
+  
   // Fallback: Allgemeine Route-Findung
   if (!routeCoordinates) {
-    routeCoordinates = findRouteBetweenStations(geoJSONRoutes, 
+    const found = findRouteBetweenStationsWithMatch(geoJSONRoutes, 
       { lat: fromCoords.lat, lon: fromCoords.lon, name: fromStation },
       { lat: toCoords.lat, lon: toCoords.lon, name: toStation },
       courseNumber,
       lakeId
     )
+    if (found) {
+      routeCoordinates = found.coordinates
+      routeMatch = found.match === 'fallback' ? 'fallback' : 'precise'
+    }
   }
   
   if (!routeCoordinates || routeCoordinates.length < 2) {
@@ -780,6 +799,7 @@ export function createRouteSegmentFromStationboard(
     courseNumber,
     internalCourseNumber,
     routeCoordinates: routeCoordinates || undefined,
+    routeMatch: routeCoordinates && routeCoordinates.length > 1 ? routeMatch : undefined,
     lakeId, // Speichere lakeId für spätere Verwendung in calculateShipPosition
   }
 }
