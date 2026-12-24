@@ -27,6 +27,8 @@ export interface ApiShip {
 }
 
 const SCHEDULE_TTL_MS = 6 * 60 * 60_000
+/** A failed load (e.g. a day without boats) is not retried sooner: it reloads every stationboard, twice. */
+const FAILED_SCHEDULE_TTL_MS = 10 * 60_000
 const POSITIONS_TTL_MS = 30_000
 
 export function toApiShips(positions: ShipPosition[]): ApiShip[] {
@@ -110,8 +112,12 @@ export function getLakeSchedule(lakeId: string, date: string): Promise<Schedule>
   const hit = schedules.get(key)
   if (hit && Date.now() - hit.at < SCHEDULE_TTL_MS) return hit.schedule
   const loading = loadSchedule(lakeId, date)
-  schedules.set(key, { at: Date.now(), schedule: loading })
-  loading.catch(() => schedules.delete(key))
+  const entry = { at: Date.now(), schedule: loading }
+  schedules.set(key, entry)
+  // Back-date a failed load so that it expires FAILED_SCHEDULE_TTL_MS from now.
+  loading.catch(() => {
+    entry.at = Date.now() - SCHEDULE_TTL_MS + FAILED_SCHEDULE_TTL_MS
+  })
   return loading
 }
 

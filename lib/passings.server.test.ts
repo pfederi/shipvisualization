@@ -107,6 +107,24 @@ describe('getPassings', () => {
     await expect(getPassings(THALWIL.lat, THALWIL.lon, now)).rejects.toThrow('stationboards down')
   })
 
+  it('goes on to tomorrow if today’s timetable is empty (no boats that day)', async () => {
+    schedule.failing.add('2026-12-24')
+    schedule.byDate['2026-12-25'] = [leg('2026-12-25T08:00:00Z')]
+    const result = await getPassings(THALWIL.lat, THALWIL.lon, new Date('2026-12-24T09:00:00Z'))
+    expect(result?.passings).toHaveLength(1)
+    expect(result?.passings[0]!.time.startsWith('2026-12-25T08')).toBe(true)
+  })
+
+  it.each([
+    // 23:30 in Zurich, the evening before the clocks go forward: 24 h later is already the 29th.
+    ['2027-03-27T22:30:00Z', '2027-03-27', '2027-03-28'],
+    // 00:30 in Zurich on the day the clocks go back: 24 h later is still the 31st.
+    ['2027-10-30T22:30:00Z', '2027-10-31', '2027-11-01'],
+  ])('takes the next calendar day as tomorrow at %s', async (now, today, tomorrow) => {
+    await getPassings(THALWIL.lat, THALWIL.lon, new Date(now))
+    expect(schedule.calls).toEqual([['zurichsee', today], ['zurichsee', tomorrow]])
+  })
+
   it('logs once per loaded schedule how many legs have a precise route', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const legs = [leg('2026-12-24T10:00:00Z'), leg('2026-12-24T11:00:00Z', 'fallback')]

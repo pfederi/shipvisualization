@@ -54,7 +54,16 @@ async function scheduleOf(lakeId: string, date: string): Promise<Schedule> {
   return schedule
 }
 
-/** The next boats passing the point, today's or, after the last one, tomorrow's; null: no lake within 5 km. */
+/** The calendar day after «YYYY-MM-DD» (adding 24 h to the time is off around a clock change). */
+function dayAfter(date: string): string {
+  const [year, month, day] = date.split('-').map(Number)
+  return new Date(Date.UTC(year!, month! - 1, day! + 1)).toISOString().slice(0, 10)
+}
+
+/**
+ * The next boats passing the point, today's or, if none are left or today has no
+ * timetable, tomorrow's; null: no lake within 5 km. Throws if neither day loads.
+ */
 export async function getPassings(lat: number, lon: number, now = new Date()): Promise<{ lake: string; updatedAt: string; passings: ApiPassing[] } | null> {
   const lake = await findLakeForPoint(lat, lon)
   if (!lake) return null
@@ -62,14 +71,18 @@ export async function getPassings(lat: number, lon: number, now = new Date()): P
   const today = zurichDate(now)
   forgetPast(lakeId, today)
   const point = { lat, lon }
-  let passings = computePassings((await scheduleOf(lakeId, today)).segments, point, now)
+  const passingsOn = async (date: string) => computePassings((await scheduleOf(lakeId, date)).segments, point, now)
+  // A day without boats fails to load like an outage does: tomorrow decides.
+  const todays = await passingsOn(today).then(
+    (found) => ({ found, error: null }),
+    (error: unknown) => ({ found: [] as ApiPassing[], error }),
+  )
+  let passings = todays.found
   if (passings.length === 0) {
-    const tomorrow = zurichDate(new Date(now.getTime() + 24 * 60 * 60_000))
-    // A failed load of tomorrow leaves the list empty.
-    passings = await scheduleOf(lakeId, tomorrow).then(
-      (next) => computePassings(next.segments, point, now),
-      () => [],
-    )
+    passings = await passingsOn(dayAfter(today)).catch(() => {
+      if (todays.error) throw todays.error
+      return []
+    })
   }
   return { lake: LAKES[lakeId]!.name, updatedAt: now.toISOString(), passings }
 }
