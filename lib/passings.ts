@@ -13,6 +13,10 @@ export const STOP_RADIUS_M = 150
 /** Pass-bys that just happened are still listed. */
 export const LOOKBACK_MS = 120_000
 export const MAX_PASSINGS = 20
+/** A leg's route longer than this times the straight line between its stations is taken for a detour. */
+export const MAX_ROUTE_DETOUR = 1.8
+/** Both ends of a leg's route have to be this close to its stations. */
+export const MAX_ROUTE_END_GAP_M = 350
 
 export interface ApiPassing {
   time: string
@@ -78,6 +82,20 @@ export function closestPointOnRoute(
     lat: point.lat + best.y / EARTH_RADIUS_M / RAD,
     lon: point.lon + best.x / (EARTH_RADIUS_M * Math.cos(point.lat * RAD)) / RAD,
   }
+}
+
+/**
+ * Whether a leg's route is good enough to say when the boat passes somewhere:
+ * matched precisely, ending at both stations and without a long way round.
+ * The map draws the others too; here a wrong route would invent pass-bys.
+ */
+export function hasUsableRoute(leg: ScheduleSegment): boolean {
+  const route = leg.routeCoordinates
+  if (leg.routeMatch !== 'precise' || !route || route.length < 2) return false
+  if (distanceM(route[0]!, leg.from) > MAX_ROUTE_END_GAP_M || distanceM(route[route.length - 1]!, leg.to) > MAX_ROUTE_END_GAP_M) return false
+  let lengthM = 0
+  for (let i = 0; i < route.length - 1; i++) lengthM += distanceM(route[i]!, route[i + 1]!)
+  return lengthM <= MAX_ROUTE_DETOUR * distanceM(leg.from, leg.to)
 }
 
 interface Match {
@@ -155,8 +173,8 @@ export function computePassings(segments: { segment: ScheduleSegment }[], point:
 
   const passes: { index: number; match: Match }[] = []
   legs.forEach((leg, i) => {
-    if (leg.routeMatch !== 'precise' || !leg.routeCoordinates) return
-    const closest = closestPointOnRoute(leg.routeCoordinates, point)
+    if (!hasUsableRoute(leg)) return
+    const closest = closestPointOnRoute(leg.routeCoordinates!, point)
     if (closest.distanceM > PASS_RADIUS_M) return
     const match = { leg, closest }
     const fromM = distanceM(closest, leg.from)

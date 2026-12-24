@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { RouteCoordinate } from './geojson-routes'
-import { closestPointOnRoute, computePassings, MAX_PASSINGS } from './passings'
+import { closestPointOnRoute, computePassings, MAX_PASSINGS, MAX_ROUTE_END_GAP_M } from './passings'
 import type { ScheduleSegment } from './positions'
+import { calculateShipPosition } from './ship-position'
 import { elapsedAtProgress } from './speed-profile'
 
 const EARTH_RADIUS_M = 6_371_000
@@ -12,6 +13,9 @@ const offset = (p: RouteCoordinate, bearingDeg: number, meters: number): RouteCo
   lat: p.lat + (meters * Math.cos(bearingDeg * RAD)) / EARTH_RADIUS_M / RAD,
   lon: p.lon + (meters * Math.sin(bearingDeg * RAD)) / (EARTH_RADIUS_M * Math.cos(p.lat * RAD)) / RAD,
 })
+
+const metres = (a: RouteCoordinate, b: RouteCoordinate) =>
+  Math.hypot((b.lat - a.lat) * RAD * EARTH_RADIUS_M, (b.lon - a.lon) * RAD * EARTH_RADIUS_M * Math.cos(a.lat * RAD))
 
 const routeKm = (route: RouteCoordinate[]) => {
   let m = 0
@@ -140,6 +144,38 @@ describe('computePassings', () => {
   it('fallbackRoutesAreSkipped', () => {
     expect(computePassings([passingLeg('10:00', '10:20', { routeMatch: 'fallback' })], SPOT, at('09:00'))).toEqual([])
     expect(computePassings([passingLeg('10:00', '10:20', { routeMatch: undefined })], SPOT, at('09:00'))).toEqual([])
+  })
+
+  it('detourRouteIsSkipped', () => {
+    // 2.8 km between the stations, but the route goes 2 km out and back: 4.9 km.
+    const out = offset(SPOT, 335, 2000)
+    const detour = leg({ from: ['Horgen (See)', STRAIGHT_A], to: ['Rüschlikon (See)', STRAIGHT_B], via: [POINT_180_M_OFF_THE_MIDDLE, out, SPOT], dep: '10:00', arr: '10:12' })
+    expect(computePassings([detour], SPOT, at('09:00'))).toEqual([])
+    // A bend that makes it 3.4 km, 1.2 times the straight line, is kept.
+    const bend = leg({ from: ['Horgen (See)', STRAIGHT_A], to: ['Rüschlikon (See)', STRAIGHT_B], via: [offset(SPOT, 335, 1000)], dep: '10:00', arr: '10:12' })
+    expect(computePassings([bend], offset(SPOT, 335, 1000), at('09:00'))).toHaveLength(1)
+  })
+
+  it('routeEndingFarFromItsStationIsSkipped', () => {
+    const { segment } = straightPass('10:00', '10:12')
+    const station = (meters: number) => ({ ...segment.to, ...offset(STRAIGHT_B, 65, meters) })
+    const passingsTo = (meters: number) => computePassings([{ segment: { ...segment, to: station(meters) } }], POINT_180_M_OFF_THE_MIDDLE, at('09:00'))
+    // Some piers lie a bit off the digitised route (Luzern Schweizerhofquai: 320 m).
+    expect(passingsTo(MAX_ROUTE_END_GAP_M - 20)).toHaveLength(1)
+    expect(passingsTo(MAX_ROUTE_END_GAP_M + 20)).toEqual([])
+    const from = { ...segment.from, ...offset(STRAIGHT_A, 245, MAX_ROUTE_END_GAP_M + 20) }
+    expect(computePassings([{ segment: { ...segment, from } }], POINT_180_M_OFF_THE_MIDDLE, at('09:00'))).toEqual([])
+  })
+
+  it('passTimeIsWhenTheMapShowsTheShipThere', async () => {
+    // A bent leg with uneven points, passed 300 m off well away from its middle.
+    const via = [offset(STRAIGHT_A, 40, 500), offset(STRAIGHT_A, 70, 900), offset(STRAIGHT_A, 55, 2100)]
+    const { segment } = leg({ from: ['Horgen (See)', STRAIGHT_A], to: ['Rüschlikon (See)', STRAIGHT_B], via, dep: '10:00', arr: '10:12' })
+    const point = offset(offset(STRAIGHT_A, 70, 900), 340, 300)
+    const [passing] = computePassings([{ segment }], point, at('09:00'))
+    const closest = closestPointOnRoute(segment.routeCoordinates!, point)
+    const ship = await calculateShipPosition([segment], new Date(passing!.time), [])
+    expect(metres(closest, { lat: ship!.latitude, lon: ship!.longitude })).toBeLessThanOrEqual(5)
   })
 
   it('mergesArrivalAndDepartureAtANearbyStation', () => {
