@@ -85,13 +85,22 @@ interface Match {
   closest: ReturnType<typeof closestPointOnRoute>
 }
 
+/** A call of a ship at a station near the point: the legs arriving there and leaving it (missing at the journey's first/last stop). */
 interface Call {
   station: string
+  /** Timetable legs of the call. */
+  arrivalLeg?: ScheduleSegment
+  departureLeg?: ScheduleSegment
+  /** The arriving/departing leg, if its route passes the point. */
   arrival?: Match
   departure?: Match
 }
 
+type CallLegs = Pick<Call, 'station' | 'arrivalLeg' | 'departureLeg'> & { key: string }
+
 const shipKey = (s: ScheduleSegment) => `${s.resolvedShipName}|${s.internalCourseNumber}`
+const sameJourney = (a: ScheduleSegment, b: ScheduleSegment) =>
+  a.destination === b.destination && (a.destinationArrival?.getTime() ?? null) === (b.destinationArrival?.getTime() ?? null)
 
 function toApi(m: Match, time: Date, stopsAt: ApiPassing['stopsAt']): ApiPassing {
   return {
@@ -123,17 +132,27 @@ export function computePassings(segments: { segment: ScheduleSegment }[], point:
       prev.set(indices[k + 1]!, indices[k]!)
     }
   }
-  /** One call at a station: the leg arriving there and the leg leaving it (either may be missing). */
-  const arrivingAt = (i: number) => {
+  /** The call at the station leg `i` arrives at; the ship's next leg leaves it if it continues the same journey from there. */
+  const arrivingAt = (i: number): CallLegs => {
     const n = next.get(i)
-    return `${i}>${n !== undefined && legs[n]!.from.name === legs[i]!.to.name ? n : ''}`
+    const dep = n !== undefined && legs[n]!.from.name === legs[i]!.to.name && sameJourney(legs[i]!, legs[n]!) ? n : undefined
+    return { key: `${i}>${dep ?? ''}`, station: legs[i]!.to.name, arrivalLeg: legs[i], departureLeg: dep === undefined ? undefined : legs[dep] }
   }
-  const leavingFrom = (i: number) => {
+  /** The call at the station leg `i` leaves; the ship's previous leg arrived there if it is the same journey. */
+  const leavingFrom = (i: number): CallLegs => {
     const p = prev.get(i)
-    return `${p !== undefined && legs[p]!.to.name === legs[i]!.from.name ? p : ''}>${i}`
+    const arr = p !== undefined && legs[p]!.to.name === legs[i]!.from.name && sameJourney(legs[p]!, legs[i]!) ? p : undefined
+    return { key: `${arr ?? ''}>${i}`, station: legs[i]!.from.name, arrivalLeg: arr === undefined ? undefined : legs[arr], departureLeg: legs[i] }
+  }
+  const calls = new Map<string, Call>()
+  const callFor = ({ key, ...legsOfCall }: CallLegs): Call => {
+    const existing = calls.get(key)
+    if (existing) return existing
+    const created: Call = legsOfCall
+    calls.set(key, created)
+    return created
   }
 
-  const calls = new Map<string, Call>()
   const passes: { index: number; match: Match }[] = []
   legs.forEach((leg, i) => {
     if (leg.routeMatch !== 'precise' || !leg.routeCoordinates) return
@@ -142,22 +161,16 @@ export function computePassings(segments: { segment: ScheduleSegment }[], point:
     const match = { leg, closest }
     const fromM = distanceM(closest, leg.from)
     const toM = distanceM(closest, leg.to)
-    if (Math.min(fromM, toM) > STOP_RADIUS_M) {
-      passes.push({ index: i, match })
-    } else if (toM <= fromM) {
-      const key = arrivingAt(i)
-      calls.set(key, { station: leg.to.name, ...calls.get(key), arrival: match })
-    } else {
-      const key = leavingFrom(i)
-      calls.set(key, { station: leg.from.name, ...calls.get(key), departure: match })
-    }
+    if (Math.min(fromM, toM) > STOP_RADIUS_M) passes.push({ index: i, match })
+    else if (toM <= fromM) callFor(arrivingAt(i)).arrival = match
+    else callFor(leavingFrom(i)).departure = match
   })
 
   const passings: ApiPassing[] = []
   for (const { index, match } of passes) {
     // A pass on a leg next to a call at a station near the point belongs to that call.
-    const leaving = calls.get(leavingFrom(index))
-    const arriving = calls.get(arrivingAt(index))
+    const leaving = calls.get(leavingFrom(index).key)
+    const arriving = calls.get(arrivingAt(index).key)
     if (leaving && !leaving.departure) {
       leaving.departure = match
     } else if (arriving && !arriving.arrival) {
@@ -170,21 +183,23 @@ export function computePassings(segments: { segment: ScheduleSegment }[], point:
       passings.push(toApi(match, time, null))
     }
   }
-  for (const call of calls.values()) {
-    const arrival = call.arrival?.leg.arrivalTime ?? null
-    const departure = call.departure?.leg.departureTime ?? null
+  // Timetable times at the station: the partner leg counts even if its route doesn't pass the point.
+  for (const c of calls.values()) {
+    const arrival = c.arrivalLeg?.arrivalTime ?? null
+    const departure = c.departureLeg?.departureTime ?? null
     passings.push(
-      toApi(call.arrival ?? call.departure!, arrival ?? departure!, {
-        station: call.station,
+      toApi(c.arrival ?? c.departure!, arrival ?? departure!, {
+        station: c.station,
         arrival: arrival?.toISOString() ?? null,
         departure: departure?.toISOString() ?? null,
       }),
     )
   }
 
+  // A ship waiting at a station near the point stays listed until it leaves.
   const cutoff = now.getTime() - LOOKBACK_MS
   return passings
-    .filter((p) => Date.parse(p.time) >= cutoff)
+    .filter((p) => Date.parse(p.stopsAt?.departure ?? p.time) >= cutoff)
     .sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
     .slice(0, MAX_PASSINGS)
 }

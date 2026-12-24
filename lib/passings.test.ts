@@ -108,6 +108,21 @@ describe('computePassings', () => {
     expect(passings[0]).toMatchObject({ ship: 'MS Wädenswil', course: '9', from: 'Horgen (See)', to: 'Rüschlikon (See)', destination: 'Rapperswil SG (See)' })
   })
 
+  it('passEarlyInTheLegFollowsTheSpeedProfile', () => {
+    // 2.8 km leg, 10:00–10:12, passed 10% along: just past the 250 m acceleration phase.
+    const point = offset(offset(STRAIGHT_A, 65, 280), 335, 180)
+    const segment = straightPass('10:00', '10:12', { distance: 2.8 })
+    // Hand-computed: approach 2 × 0.25 km counts double (half speed) → 3.3 equivalent km over 12 min.
+    const tA = (0.5 / 3.3) * 12 // 1.818 min to sail the first 250 m
+    const tC = (2.3 / 3.3) * 12 // 8.364 min cruising
+    const elapsedMin = tA + ((0.1 - 0.25 / 2.8) / (2.3 / 2.8)) * tC // 1.927 min = 115.6 s
+    const expected = at('10:00').getTime() + elapsedMin * 60_000
+    const linear = at('10:00').getTime() + 0.1 * 12 * 60_000 // 72 s
+    expect(Math.abs(expected - linear)).toBeGreaterThan(1000)
+    const passings = computePassings([segment], point, at('09:00'))
+    expect(Math.abs(Date.parse(passings[0]!.time) - expected)).toBeLessThanOrEqual(1000)
+  })
+
   it('legFarAwayIsExcluded', () => {
     const a = offset(SPOT, 0, 1000)
     const segment = leg({ from: ['Horgen (See)', offset(a, 90, 1500)], to: ['Rüschlikon (See)', offset(a, 270, 1500)], dep: '10:00', arr: '10:12' })
@@ -166,6 +181,50 @@ describe('computePassings', () => {
       { station: 'Thalwil (See)', arrival: at('10:31').toISOString(), departure: at('10:33').toISOString() },
       { station: 'Thalwil (See)', arrival: at('14:27').toISOString(), departure: at('14:29').toISOString() },
     ])
+  })
+
+  it('terminusArrivalAndNextJourneyStaySeparate', () => {
+    // The ship ends a journey at Thalwil at 10:31 and starts the next one there at 11:30.
+    const point = offset(THALWIL, 270, 100)
+    const day = [
+      leg({ from: ['Oberrieden (See)', OBERRIEDEN], to: ['Thalwil (See)', THALWIL], dep: '10:24', arr: '10:31', over: { destination: 'Thalwil (See)', destinationArrival: at('10:31') } }),
+      leg({ from: ['Thalwil (See)', THALWIL], to: ['Rüschlikon (See)', RUESCHLIKON], dep: '11:30', arr: '11:37', over: { destination: 'Rüschlikon (See)', destinationArrival: at('11:37') } }),
+    ]
+    expect(computePassings(day, point, at('09:00')).map((p) => p.stopsAt)).toEqual([
+      { station: 'Thalwil (See)', arrival: at('10:31').toISOString(), departure: null },
+      { station: 'Thalwil (See)', arrival: null, departure: at('11:30').toISOString() },
+    ])
+    const later = computePassings(day, point, at('10:40'))
+    expect(later).toHaveLength(1)
+    expect(later[0]).toMatchObject({ time: at('11:30').toISOString(), stopsAt: { station: 'Thalwil (See)', arrival: null, departure: at('11:30').toISOString() } })
+  })
+
+  it('partnerTimeComesFromTheTimetableEvenWithoutAPreciseRoute', () => {
+    const point = offset(THALWIL, 270, 100)
+    const arriving = leg({ from: ['Oberrieden (See)', OBERRIEDEN], to: ['Thalwil (See)', THALWIL], dep: '10:24', arr: '10:31' })
+    const departing = leg({ from: ['Thalwil (See)', THALWIL], to: ['Rüschlikon (See)', RUESCHLIKON], dep: '10:33', arr: '10:40', over: { routeMatch: 'fallback' } })
+    const passings = computePassings([arriving, departing], point, at('09:00'))
+    expect(passings).toHaveLength(1)
+    expect(passings[0]!.stopsAt).toEqual({ station: 'Thalwil (See)', arrival: at('10:31').toISOString(), departure: at('10:33').toISOString() })
+    // The same with the arriving leg's route missing: the entry comes from the departing leg.
+    const reversed = computePassings([{ segment: { ...arriving.segment, routeMatch: 'fallback' } }, { segment: { ...departing.segment, routeMatch: 'precise' } }], point, at('09:00'))
+    expect(reversed).toHaveLength(1)
+    expect(reversed[0]).toMatchObject({
+      time: at('10:31').toISOString(),
+      from: 'Thalwil (See)',
+      stopsAt: { station: 'Thalwil (See)', arrival: at('10:31').toISOString(), departure: at('10:33').toISOString() },
+    })
+  })
+
+  it('waitingShipStaysListedUntilItLeaves', () => {
+    const point = offset(THALWIL, 270, 100)
+    const day = [
+      leg({ from: ['Oberrieden (See)', OBERRIEDEN], to: ['Thalwil (See)', THALWIL], dep: '10:24', arr: '10:31' }),
+      leg({ from: ['Thalwil (See)', THALWIL], to: ['Rüschlikon (See)', RUESCHLIKON], dep: '10:40', arr: '10:47' }),
+    ]
+    expect(computePassings(day, point, at('10:36'))).toHaveLength(1)
+    expect(computePassings(day, point, at('10:41'))).toHaveLength(1)
+    expect(computePassings(day, point, at('10:43'))).toEqual([])
   })
 
   it('firstStopHasNoArrival', () => {
