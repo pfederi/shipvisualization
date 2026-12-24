@@ -20,6 +20,10 @@ export function nameLookupDay(date: string): Date {
   return new Date(`${date}T12:00:00Z`)
 }
 
+/** Course number without letters and leading zeros, e.g. «7» for «BAT 07». */
+export const shortCourse = (c: { internalCourseNumber?: string; officialCourseNumber?: string; courseNumber?: string }) =>
+  (c.internalCourseNumber || c.officialCourseNumber || c.courseNumber || '').match(/\d+/)?.[0]?.replace(/^0+/, '') || ''
+
 export type ScheduleSegment = RouteSegment & {
   arrivalAtFromStation: Date
   resolvedShipName: string

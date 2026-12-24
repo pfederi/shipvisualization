@@ -1,6 +1,6 @@
 import { loadRoutesFromFile } from './geojson-routes.server'
 import { getConnectedLakes, getStationCoordinates, LAKES, loadLakeData } from './lakes-config'
-import { buildDailySegments, computePositions, nameLookupDay, type ScheduleSegment, zurichDate } from './positions'
+import { buildDailySegments, computePositions, nameLookupDay, type ScheduleSegment, shortCourse, zurichDate } from './positions'
 import { getShipNameByCourseNumber } from './ship-names-api'
 import type { ShipPosition } from './ship-position'
 import { getAllStationsStationboard } from './transport-api'
@@ -28,8 +28,6 @@ export interface ApiShip {
 
 const SCHEDULE_TTL_MS = 6 * 60 * 60_000
 const POSITIONS_TTL_MS = 30_000
-
-const shortCourse = (p: ShipPosition) => (p.internalCourseNumber || p.officialCourseNumber || p.courseNumber || '').match(/\d+/)?.[0]?.replace(/^0+/, '') || ''
 
 export function toApiShips(positions: ShipPosition[]): ApiShip[] {
   return positions
