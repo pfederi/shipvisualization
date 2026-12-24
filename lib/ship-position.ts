@@ -4,6 +4,7 @@ import { ShipRouteData, RouteCoordinate } from './geojson-routes'
 import { getZurichseeRouteBonus, shouldDebugZurichseeRoute } from './lakes/zurichsee-routes'
 import { findGreifenseeRoute, shouldDebugGreifenseeRoute } from './lakes/greifensee-routes'
 import { findAegeriseeRoute, shouldDebugAegeriseeRoute } from './lakes/aegerisee-routes'
+import { APPROACH_DISTANCE_KM, progressAtElapsed } from './speed-profile'
 
 export interface ShipPosition {
   id: string
@@ -38,12 +39,13 @@ export interface RouteSegment {
   routeCoordinates?: RouteCoordinate[] // Koordinaten entlang der Route
   resolvedShipName?: string // Bereits aufgelöster Schiffsname
   lakeId?: string // See-ID für seespezifische Route-Findung
+  routeMatch?: 'precise' | 'fallback' // Wie genau die Route passt; undefined ohne Route
 }
 
 // Geschwindigkeiten in Knoten (ca.)
 const CRUISING_SPEED = 12 // Normale Fahrtgeschwindigkeit
 const APPROACH_SPEED = 6 // Langsamere Geschwindigkeit bei Ankunft/Abfahrt
-const APPROACH_DISTANCE = 0.25 // km vor/nach Haltestelle (250m)
+const APPROACH_DISTANCE = APPROACH_DISTANCE_KM // km vor/nach Haltestelle (250m)
 const AVERAGE_SPEED_KMH = 22 // Durchschnittliche Geschwindigkeit in km/h für Schätzung
 
 // Haversine-Formel für Distanzberechnung
@@ -67,6 +69,17 @@ function findRouteBetweenStations(
   courseNumber?: string,
   lakeId?: string
 ): RouteCoordinate[] | null {
+  return findRouteBetweenStationsWithMatch(routes, from, to, courseNumber, lakeId)?.coordinates ?? null
+}
+
+/** Like findRouteBetweenStations, but also reports how close the matched route is to the stations. */
+export function findRouteBetweenStationsWithMatch(
+  routes: ShipRouteData[],
+  from: { lat: number; lon: number; name: string },
+  to: { lat: number; lon: number; name: string },
+  courseNumber?: string,
+  lakeId?: string
+): { coordinates: RouteCoordinate[]; match: 'ideal' | 'good' | 'fallback' } | null {
   const IDEAL_DISTANCE = 0.8 // Erhöht auf 800m für bessere Treffer in großen Häfen
   const MAX_DISTANCE = 1.5 // Erhöht auf 1.5km
   const FALLBACK_DISTANCE = 5.0 // ~5km
@@ -214,7 +227,7 @@ function findRouteBetweenStations(
     console.warn(`❌ Absolut keine Route gefunden für ${from.name} -> ${to.name}. Nächste Punkte waren ${absoluteMinDist.toFixed(3)} km entfernt.`)
   }
   
-  return bestMatch
+  return bestMatch && bestMatchType ? { coordinates: bestMatch, match: bestMatchType } : null
 }
 
 // Berechnet die Position entlang einer Route basierend auf Fortschritt
@@ -317,43 +330,8 @@ export async function calculateShipPosition(
       const elapsed = (currentTime.getTime() - segment.departureTime.getTime()) / 1000 / 60 // Minuten
       const totalDuration = (segment.arrivalTime.getTime() - segment.departureTime.getTime()) / 1000 / 60
       
-      // Nicht-lineare Progress-Berechnung (Langsamer bei Start und Ende, schnelleres Beschleunigen/Verzögern)
-      // Wir berechnen einen gewichteten Fortschritt
-      let progress: number
-      const D = segment.distance
-      const dA = APPROACH_DISTANCE // 0.25 km (250m)
-      
-      if (D > 2 * dA) {
-        // Zeitanteile berechnen (Annahme: Approach ist halb so schnell wie Cruising)
-        // t = d / v. Wenn v_approach = 0.5 * v_cruising, dann dauert 1km Approach so lange wie 2km Cruising.
-        const equivalentDistance = (D - 2 * dA) + (2 * dA * 2) // Die "zeitliche" Distanz
-        const tA = (dA * 2) / equivalentDistance * totalDuration // Zeit für einen Approach-Teil
-        const tC = (D - 2 * dA) / equivalentDistance * totalDuration // Zeit für Cruising-Teil
-        
-        if (elapsed < tA) {
-          // Phase 1: Abfahrt (Beschleunigung/Langsamfahrt)
-          // Quadratische Kurve für schnelleres Beschleunigen
-          const normalizedTime = elapsed / tA
-          const accelerationFactor = normalizedTime * normalizedTime // Quadratisch für schnelleres Beschleunigen
-          progress = accelerationFactor * (dA / D)
-        } else if (elapsed < tA + tC) {
-          // Phase 2: Reiseflug (Konstante Geschwindigkeit)
-          const cruisingElapsed = elapsed - tA
-          progress = (dA / D) + (cruisingElapsed / tC) * ((D - 2 * dA) / D)
-        } else {
-          // Phase 3: Ankunft (Verzögerung/Langsamfahrt)
-          // Quadratische Kurve für schnelleres Verzögern
-          const arrivalElapsed = elapsed - (tA + tC)
-          const normalizedTime = arrivalElapsed / tA
-          const decelerationFactor = 1 - (1 - normalizedTime) * (1 - normalizedTime) // Umgekehrte Quadratik für schnelleres Verzögern
-          progress = ((D - dA) / D) + decelerationFactor * (dA / D)
-        }
-      } else {
-        // Wenn Strecke extrem kurz ist, einfach linear
-        progress = elapsed / totalDuration
-      }
-      
-      progress = Math.min(1, Math.max(0, progress))
+      // Nicht-lineare Progress-Berechnung (langsamer bei Start und Ende)
+      const progress = progressAtElapsed(elapsed, totalDuration, segment.distance)
 
       let lat: number
       let lon: number
@@ -681,14 +659,21 @@ export function createRouteSegmentFromStationboard(
     )
   }
   
+  // Seespezifische Treffer gelten als genau
+  let routeMatch: RouteSegment['routeMatch'] = routeCoordinates ? 'precise' : undefined
+  
   // Fallback: Allgemeine Route-Findung
   if (!routeCoordinates) {
-    routeCoordinates = findRouteBetweenStations(geoJSONRoutes, 
+    const found = findRouteBetweenStationsWithMatch(geoJSONRoutes, 
       { lat: fromCoords.lat, lon: fromCoords.lon, name: fromStation },
       { lat: toCoords.lat, lon: toCoords.lon, name: toStation },
       courseNumber,
       lakeId
     )
+    if (found) {
+      routeCoordinates = found.coordinates
+      routeMatch = found.match === 'fallback' ? 'fallback' : 'precise'
+    }
   }
   
   if (!routeCoordinates || routeCoordinates.length < 2) {
@@ -814,6 +799,7 @@ export function createRouteSegmentFromStationboard(
     courseNumber,
     internalCourseNumber,
     routeCoordinates: routeCoordinates || undefined,
+    routeMatch: routeCoordinates && routeCoordinates.length > 1 ? routeMatch : undefined,
     lakeId, // Speichere lakeId für spätere Verwendung in calculateShipPosition
   }
 }

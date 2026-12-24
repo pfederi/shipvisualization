@@ -15,10 +15,20 @@ export function zurichDate(d: Date): string {
   return ZURICH_DATE.format(d)
 }
 
+/** The calendar day after «YYYY-MM-DD» (adding 24 h to the time is off around a clock change). */
+export function dayAfter(date: string): string {
+  const [year, month, day] = date.split('-').map(Number)
+  return new Date(Date.UTC(year!, month! - 1, day! + 1)).toISOString().slice(0, 10)
+}
+
 /** Noon UTC of a timetable day: the ship-name lookup takes the day with toISOString(), which this keeps right. */
 export function nameLookupDay(date: string): Date {
   return new Date(`${date}T12:00:00Z`)
 }
+
+/** Course number without letters and leading zeros, e.g. «7» for «BAT 07». */
+export const shortCourse = (c: { internalCourseNumber?: string; officialCourseNumber?: string; courseNumber?: string }) =>
+  (c.internalCourseNumber || c.officialCourseNumber || c.courseNumber || '').match(/\d+/)?.[0]?.replace(/^0+/, '') || ''
 
 export type ScheduleSegment = RouteSegment & {
   arrivalAtFromStation: Date
