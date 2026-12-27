@@ -11,7 +11,7 @@ vi.mock('./transport-api', () => ({
 }))
 vi.mock('./ship-names-api', () => ({ getShipNameByCourseNumber: async () => null }))
 
-import { getLakePositions, scheduledDates } from './positions.server'
+import { getLakePositions, getLakeSchedule, scheduledDates } from './positions.server'
 
 const [a, b] = ZURICHSEE_STATIONS
 const loc = (name: string) => ({ id: '', name, coordinate: { type: 'WGS84', x: 0, y: 0 } }) as never
@@ -43,6 +43,44 @@ describe('positions endpoint timetable', () => {
 
   it('keeps no timetable of past days', async () => {
     await getLakePositions('zurichsee', new Date('2026-11-22T11:00:00Z'))
-    expect(scheduledDates('zurichsee')).toEqual(['2026-11-22'])
+    // The 23rd has no boats: its failed load is kept too, so it isn't asked for again at once.
+    expect(scheduledDates('zurichsee')).toEqual(['2026-11-22', '2026-11-23'])
+  })
+})
+
+describe('a timetable that failed to load', () => {
+  it('is not asked for again for 10 minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-01T10:00:00Z'))
+      boards.calls = []
+      await expect(getLakeSchedule('zurichsee', '2026-12-01')).rejects.toThrow('Fahrplan leer')
+      expect(boards.calls).toHaveLength(2)
+
+      vi.setSystemTime(new Date('2026-12-01T10:09:00Z'))
+      await expect(getLakeSchedule('zurichsee', '2026-12-01')).rejects.toThrow('Fahrplan leer')
+      expect(boards.calls).toHaveLength(2)
+
+      vi.setSystemTime(new Date('2026-12-01T10:11:00Z'))
+      boards.byDate['2026-12-01'] = new Map([['s', [journey('2026-12-01T12:00:00+0100', '2026-12-01T12:10:00+0100')]]])
+      await expect(getLakeSchedule('zurichsee', '2026-12-01')).resolves.toMatchObject({ segments: [expect.anything()] })
+      expect(boards.calls).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('after the last departure around a clock change', () => {
+  it.each([
+    // 23:30 in Zurich before the clocks go forward: 24 h later is already the 29th.
+    ['2027-03-27T22:30:00Z', '2027-03-27', '2027-03-28', '+0100'],
+    // 00:30 in Zurich on the day they go back: 24 h later is still the 31st.
+    ['2027-10-30T22:30:00Z', '2027-10-31', '2027-11-01', '+0200'],
+  ])('takes the next calendar day’s departures at %s', async (now, today, tomorrow, offset) => {
+    boards.byDate[today] = new Map([['s', [journey(`${today}T00:05:00${offset}`, `${today}T00:15:00${offset}`)]]])
+    boards.calls = []
+    await getLakePositions('zurichsee', new Date(now))
+    expect([...new Set(boards.calls.map((c) => c.date))]).toEqual([today, tomorrow])
   })
 })

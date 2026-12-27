@@ -135,94 +135,99 @@ export async function loadFerryStationsFromGeoJSON(geojsonPath: string): Promise
       return []
     }
 
-    const geojson: GeoJSON = await response.json()
-    const stations: Station[] = []
-
-    geojson.features.forEach((feature) => {
-      // Suche nach Point-Geometrien mit ferry-bezogenen Eigenschaften
-      if (feature.geometry.type === 'Point' &&
-          feature.properties &&
-          feature.geometry.coordinates) {
-
-        const props = feature.properties
-
-        // Prüfe auf verschiedene ferry/stop Indikatoren
-        const hasFerryRelation = props['@relations']?.some((rel: any) =>
-          rel.role === 'stop' &&
-          (rel.reltags?.route === 'ferry' ||
-           rel.reltags?.operator === 'SGV' ||
-           rel.reltags?.operator === 'ZSG' ||
-           rel.reltags?.operator === 'SGG')
-        )
-        
-        // Prüfe auch direkt auf ferry_terminal (für Greifensee und andere)
-        const isFerryTerminal = props.amenity === 'ferry_terminal' || 
-                                props.ferry === 'yes' ||
-                                props['public_transport'] === 'station' ||
-                                props['public_transport'] === 'stop_position'
-        
-        // Prüfe zuerst, ob die Station einen Namen hat
-        const name = props.name || props['seamark:name'] || props['@name'] || ''
-        
-        // Wenn die Station nur durch Relations erkannt wird, aber keinen Namen hat, überspringe sie
-        // Nur Stationen mit ferry_terminal/stop_position sollten auch ohne Namen geladen werden (falls sie später einen Namen bekommen)
-        if (!name || name.trim() === '') {
-          // Überspringe Stationen ohne Namen, die nur durch Relations erkannt werden
-          if (hasFerryRelation && !isFerryTerminal) {
-            return
-          }
-          // Für ferry_terminal/stop_position Stationen ohne Namen: überspringe ebenfalls
-          // (diese sollten im GeoJSON benannt sein)
-          if (isFerryTerminal) {
-            console.warn(`⚠️ Ferry-Terminal ohne Namen übersprungen: (${props.latitude || '?'}, ${props.longitude || '?'})`)
-            return
-          }
-        }
-        
-        const isFerryStop = hasFerryRelation || isFerryTerminal
-
-        if (isFerryStop) {
-          const coords = feature.geometry.coordinates
-          // GeoJSON Point coordinates sind immer [lon, lat]
-          let lon: number, lat: number
-          if (Array.isArray(coords[0]) && typeof coords[0][0] === 'number') {
-            // Verschachteltes Array: [[lon, lat]]
-            const firstCoord = coords[0] as number[]
-            lon = firstCoord[0]
-            lat = firstCoord[1]
-          } else {
-            // Flaches Array: [lon, lat]
-            const flatCoords = coords as unknown as number[]
-            lon = flatCoords[0]
-            lat = flatCoords[1]
-          }
-
-          // Bereinige den Namen - behalte SGV-spezifische Namen
-          let cleanName = name
-            .replace(/^\d+:\s*/, '') // Entferne führende Zahlen (z.B. "3600: ")
-            .replace(/\s*Kurs\s*\d+(?:,\d+)*$/, '') // Entferne Kursnummern am Ende
-            .trim()
-
-          // Spezielle Behandlung für bekannte Stationen - aber behalte die spezifischen Namen
-          // Die GeoJSON-Namen sollten bereits korrekt sein, wir müssen sie nur normalisieren
-          const finalName = cleanName
-
-          stations.push({
-            name: finalName,
-            latitude: lat,
-            longitude: lon,
-            uic_ref: props.uic_ref || undefined // UIC-Ref aus GeoJSON falls vorhanden
-          })
-        }
-      }
-    })
-
+    const stations = parseFerryStationsGeoJSON(await response.json())
     console.log(`📍 ${stations.length} Ferry-Stationen aus GeoJSON geladen`)
     return stations
   } catch (error) {
     console.warn('Fehler beim Laden der Ferry-Stationen aus GeoJSON:', error)
     return []
   }
+}
+
+/** Ferry stations of a GeoJSON FeatureCollection (named stop points); pure, for browser and server. */
+export function parseFerryStationsGeoJSON(geojson: GeoJSON): Station[] {
+  const stations: Station[] = []
+
+  geojson.features.forEach((feature) => {
+    // Suche nach Point-Geometrien mit ferry-bezogenen Eigenschaften
+    if (feature.geometry.type === 'Point' &&
+        feature.properties &&
+        feature.geometry.coordinates) {
+
+      const props = feature.properties
+
+      // Prüfe auf verschiedene ferry/stop Indikatoren
+      const hasFerryRelation = props['@relations']?.some((rel: any) =>
+        rel.role === 'stop' &&
+        (rel.reltags?.route === 'ferry' ||
+         rel.reltags?.operator === 'SGV' ||
+         rel.reltags?.operator === 'ZSG' ||
+         rel.reltags?.operator === 'SGG')
+      )
+      
+      // Prüfe auch direkt auf ferry_terminal (für Greifensee und andere)
+      const isFerryTerminal = props.amenity === 'ferry_terminal' || 
+                              props.ferry === 'yes' ||
+                              props['public_transport'] === 'station' ||
+                              props['public_transport'] === 'stop_position'
+      
+      // Prüfe zuerst, ob die Station einen Namen hat
+      const name = props.name || props['seamark:name'] || props['@name'] || ''
+      
+      // Wenn die Station nur durch Relations erkannt wird, aber keinen Namen hat, überspringe sie
+      // Nur Stationen mit ferry_terminal/stop_position sollten auch ohne Namen geladen werden (falls sie später einen Namen bekommen)
+      if (!name || name.trim() === '') {
+        // Überspringe Stationen ohne Namen, die nur durch Relations erkannt werden
+        if (hasFerryRelation && !isFerryTerminal) {
+          return
+        }
+        // Für ferry_terminal/stop_position Stationen ohne Namen: überspringe ebenfalls
+        // (diese sollten im GeoJSON benannt sein)
+        if (isFerryTerminal) {
+          console.warn(`⚠️ Ferry-Terminal ohne Namen übersprungen: (${props.latitude || '?'}, ${props.longitude || '?'})`)
+          return
+        }
+      }
+      
+      const isFerryStop = hasFerryRelation || isFerryTerminal
+
+      if (isFerryStop) {
+        const coords = feature.geometry.coordinates
+        // GeoJSON Point coordinates sind immer [lon, lat]
+        let lon: number, lat: number
+        if (Array.isArray(coords[0]) && typeof coords[0][0] === 'number') {
+          // Verschachteltes Array: [[lon, lat]]
+          const firstCoord = coords[0] as number[]
+          lon = firstCoord[0]
+          lat = firstCoord[1]
+        } else {
+          // Flaches Array: [lon, lat]
+          const flatCoords = coords as unknown as number[]
+          lon = flatCoords[0]
+          lat = flatCoords[1]
+        }
+
+        // Bereinige den Namen - behalte SGV-spezifische Namen
+        let cleanName = name
+          .replace(/^\d+:\s*/, '') // Entferne führende Zahlen (z.B. "3600: ")
+          .replace(/\s*Kurs\s*\d+(?:,\d+)*$/, '') // Entferne Kursnummern am Ende
+          .trim()
+
+        // Spezielle Behandlung für bekannte Stationen - aber behalte die spezifischen Namen
+        // Die GeoJSON-Namen sollten bereits korrekt sein, wir müssen sie nur normalisieren
+        const finalName = cleanName
+
+        stations.push({
+          name: finalName,
+          latitude: lat,
+          longitude: lon,
+          uic_ref: props.uic_ref || undefined // UIC-Ref aus GeoJSON falls vorhanden
+        })
+      }
+    }
+  })
+
+  return stations
 }
 
 /**

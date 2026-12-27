@@ -1,6 +1,6 @@
-import { loadRoutesFromFile } from './geojson-routes.server'
-import { getConnectedLakes, getStationCoordinates, LAKES, loadLakeData } from './lakes-config'
-import { buildDailySegments, computePositions, nameLookupDay, type ScheduleSegment, zurichDate } from './positions'
+import { loadRoutesFromFile, loadServerLakeData } from './geojson-routes.server'
+import { getConnectedLakes, getStationCoordinates, LAKES } from './lakes-config'
+import { buildDailySegments, computePositions, dayAfter, nameLookupDay, type ScheduleSegment, shortCourse, zurichDate } from './positions'
 import { getShipNameByCourseNumber } from './ship-names-api'
 import type { ShipPosition } from './ship-position'
 import { getAllStationsStationboard } from './transport-api'
@@ -27,9 +27,9 @@ export interface ApiShip {
 }
 
 const SCHEDULE_TTL_MS = 6 * 60 * 60_000
+/** A failed load (e.g. a day without boats) is not retried sooner: it reloads every stationboard, twice. */
+const FAILED_SCHEDULE_TTL_MS = 10 * 60_000
 const POSITIONS_TTL_MS = 30_000
-
-const shortCourse = (p: ShipPosition) => (p.internalCourseNumber || p.officialCourseNumber || p.courseNumber || '').match(/\d+/)?.[0]?.replace(/^0+/, '') || ''
 
 export function toApiShips(positions: ShipPosition[]): ApiShip[] {
   return positions
@@ -75,11 +75,11 @@ const entryCount = (boards: Map<string, unknown[]>) => Array.from(boards.values(
 
 async function loadSchedule(lakeId: string, date: string): Promise<Schedule> {
   const lakeIds = getConnectedLakes(lakeId)
-  const lakeData = await Promise.all(lakeIds.map((id) => loadLakeData(id)))
+  const lakeData = await Promise.all(lakeIds.map((id) => loadServerLakeData(id)))
   const stations = lakeData.flatMap((d) => d.stations)
   const mapping = Object.assign({}, ...lakeData.map((d) => d.mapping)) as Record<string, string>
   const geoRoutes = (await Promise.all(lakeIds.map((id) => loadRoutesFromFile(LAKES[id]!.geojsonPath)))).flat()
-  const ids = stations.map((s) => s.uic_ref || s.name)
+  const ids = Array.from(new Set(stations.map((s) => s.uic_ref || s.name)))
   // transport.opendata.ch errors come back as empty boards (and stay cached): ask once past the cache, then fail.
   let stationboards = await getAllStationsStationboard(ids, date, '00:00')
   if (entryCount(stationboards) === 0) stationboards = await getAllStationsStationboard(ids, date, '00:00', true)
@@ -102,17 +102,22 @@ export function scheduledDates(lakeId: string): string[] {
 }
 
 /** Forgets the timetables of days before `today` (the server runs for weeks). */
-function forgetPast(lakeId: string, today: string): void {
+export function forgetPast(lakeId: string, today: string): void {
   for (const date of scheduledDates(lakeId)) if (date < today) schedules.delete(`${lakeId}|${date}`)
 }
 
-function schedule(lakeId: string, date: string): Promise<Schedule> {
+/** The legs of a lake (and the lakes connected to it) on a timetable day, cached 6 h. */
+export function getLakeSchedule(lakeId: string, date: string): Promise<Schedule> {
   const key = `${lakeId}|${date}`
   const hit = schedules.get(key)
   if (hit && Date.now() - hit.at < SCHEDULE_TTL_MS) return hit.schedule
   const loading = loadSchedule(lakeId, date)
-  schedules.set(key, { at: Date.now(), schedule: loading })
-  loading.catch(() => schedules.delete(key))
+  const entry = { at: Date.now(), schedule: loading }
+  schedules.set(key, entry)
+  // Back-date a failed load so that it expires FAILED_SCHEDULE_TTL_MS from now.
+  loading.catch(() => {
+    entry.at = Date.now() - SCHEDULE_TTL_MS + FAILED_SCHEDULE_TTL_MS
+  })
   return loading
 }
 
@@ -120,8 +125,7 @@ function schedule(lakeId: string, date: string): Promise<Schedule> {
 async function departuresFrom(lakeId: string, segments: { segment: ScheduleSegment }[], now: Date): Promise<Departure[]> {
   const today = upcomingDepartures(segments, now)
   if (today.length > 0) return today
-  const tomorrow = zurichDate(new Date(now.getTime() + 24 * 60 * 60_000))
-  return schedule(lakeId, tomorrow).then(({ segments: next }) => upcomingDepartures(next, now), () => [])
+  return getLakeSchedule(lakeId, dayAfter(zurichDate(now))).then(({ segments: next }) => upcomingDepartures(next, now), () => [])
 }
 
 /** Ships sailing or waiting at a station now on a lake, cached 30 s; the day's timetable is built once per 6 h. */
@@ -133,7 +137,7 @@ export function getLakePositions(
   if (hit && now.getTime() - hit.at < POSITIONS_TTL_MS) return hit.result
   const today = zurichDate(now)
   forgetPast(lakeId, today)
-  const result = schedule(lakeId, today).then(async ({ segments, geoRoutes }) => {
+  const result = getLakeSchedule(lakeId, today).then(async ({ segments, geoRoutes }) => {
     const departures = await departuresFrom(lakeId, segments, now)
     return {
       updatedAt: now.toISOString(),
